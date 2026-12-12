@@ -12,6 +12,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { test } = require('node:test');
 
 const ROOT = path.resolve(__dirname, '..');
+const PROXIED_CLIENT_IP = '192.0.2.1';
 const FIREWALL_HELPER = path.join(ROOT, 'scripts', 'tuneos-firewall');
 const TUNEOS_TAG = 'TuneOS-12345678-1234-1234-1234-123456789abc';
 
@@ -22,6 +23,14 @@ async function availablePort() {
   const { port } = listener.address();
   await new Promise((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
   return port;
+}
+
+function nonLoopbackIPv4Address() {
+  for (const addresses of Object.values(os.networkInterfaces())) {
+    const address = addresses?.find((entry) => entry.family === 'IPv4' && !entry.internal && !entry.address.startsWith('169.254.'));
+    if (address) return address.address;
+  }
+  return null;
 }
 
 async function waitForServer(baseUrl, child, logFile) {
@@ -59,7 +68,7 @@ test('authentication protects APIs and live host integrations use the isolated t
   seedDb.close();
   const child = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
     cwd: ROOT,
-    env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), ALLOWED_CLIENT_IPS: '127.0.0.1', TUNEOS_DATA_DIR: dataDir, TUNEOS_OS_ADMIN_ID: adminId },
+    env: { ...process.env, HOST: '0.0.0.0', PORT: String(port), ALLOWED_CLIENT_IPS: `127.0.0.1,${PROXIED_CLIENT_IP}`, TUNEOS_DATA_DIR: dataDir, TUNEOS_OS_ADMIN_ID: adminId },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   child.stdout.on('data', (chunk) => fs.appendFileSync(logFile, chunk));
@@ -77,6 +86,20 @@ test('authentication protects APIs and live host integrations use the isolated t
   const publicHealth = await fetch(`${baseUrl}/api/health`);
   assert.equal(publicHealth.status, 200);
   assert.equal((await fetch(`${baseUrl}/api/auth/session`)).status, 200);
+
+  const proxiedAllowedClient = await fetch(`${baseUrl}/api/auth/session`, { headers: { 'X-Forwarded-For': PROXIED_CLIENT_IP } });
+  assert.equal(proxiedAllowedClient.status, 200, 'The allowlisted Windows client should pass through a trusted loopback proxy');
+  const proxiedUnlistedClient = await fetch(`${baseUrl}/api/auth/session`, { headers: { 'X-Forwarded-For': '198.51.100.25' } });
+  assert.equal(proxiedUnlistedClient.status, 403, 'A trusted proxy must still enforce the exact client IP allowlist');
+  const directAddress = nonLoopbackIPv4Address();
+  if (directAddress) {
+    const spoofedForwardedClient = await fetch(`http://${directAddress}:${port}/api/auth/session`, {
+      headers: { 'X-Forwarded-For': PROXIED_CLIENT_IP }
+    });
+    assert.equal(spoofedForwardedClient.status, 403, 'Forwarded headers from an untrusted direct connection must not bypass the allowlist');
+  } else {
+    t.diagnostic('Skipped direct forwarded-header spoofing assertion: no non-loopback IPv4 interface is available.');
+  }
 
   const protectedRoutes = [
     ['/api/tracks', 'GET'], ['/api/tracks/import', 'POST'], ['/api/audio/1', 'GET'],

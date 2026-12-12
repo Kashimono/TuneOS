@@ -91,9 +91,9 @@ function requireOsAdmin(req, res, next) {
 
 const app = express();
 app.disable('x-powered-by');
-app.set('trust proxy', false);
+app.set('trust proxy', 'loopback');
 app.use((req, res, next) => {
-  const ip = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+  const ip = (req.ip || '').replace(/^::ffff:/, '');
   const local = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
   if (allowedIps.length ? !allowedIps.includes(ip) : !local) {
     return res.status(403).json({ error: 'Client IP is not allowlisted. Configure ALLOWED_CLIENT_IPS for trusted LAN access.' });
